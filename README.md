@@ -66,10 +66,46 @@ Bot 以普通 TS6 客户端身份加入服务器，由用户在网页管理台�
 
 ### 2.1 Docker / 1Panel 安装（推荐）
 
-#### 方式 A：命令行 Docker Compose（源码构建）
+本仓库已配置 GitHub Actions 自动构建 `linux/amd64` 与 `linux/arm64` 双架构镜像并发布至 GHCR：
+
+```
+ghcr.io/luzw5732/teamspeak6-relay-bot:latest
+```
+
+#### 方式 A：直接使用 GHCR 预构建镜像（1Panel / Docker Compose）
+
+1Panel 的编排解析器推荐使用**短语法挂载**与绝对路径。在服务器上先建好 `/opt/ts6-relay-bot/config/config.yaml`（可复制 [config/config.example.yaml](config/config.example.yaml)，将 `web.enabled` 设为 `true`、`web.listen` 设为 `"0.0.0.0:8080"`、`server.address` 设为 `""`，并执行 `chmod 644`），再在 1Panel「容器 → 编排」或服务器 `compose.yaml` 中粘贴以下配置：
+
+```yaml
+services:
+  relaybot:
+    image: ghcr.io/luzw5732/teamspeak6-relay-bot:latest
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      TS6_SERVER_PASSWORD: "${TS6_SERVER_PASSWORD:-}"
+      TS6_RELAY_WEB_TOKEN: "${TS6_RELAY_WEB_TOKEN:-}"
+    ports:
+      - "${ICE_UDP_PORT:-50000}:${ICE_UDP_PORT:-50000}/udp"
+      - "${TS6_RELAY_WEB_PORT:-35700}:8080/tcp"   # 建议配合 1Panel HTTPS 反向代理时改为 127.0.0.1:35700:8080/tcp
+    volumes:
+      - /opt/ts6-relay-bot/config/config.yaml:/etc/ts6-relay/config.yaml:ro
+      - relaybot-data:/data
+    tmpfs:
+      - /run/ts6-relay:mode=0700,uid=10001,gid=10001
+
+volumes:
+  relaybot-data:
+```
+
+> 后续升级只需执行 `docker compose pull && docker compose up -d`（或在 1Panel 中重建容器），持久化卷 `relaybot-data` 内的身份与配置会自动保留。
+
+#### 方式 B：命令行 Docker Compose（本地源码构建）
 
 1. 克隆仓库并准备配置文件（容器以非 root 用户 `10001:10001` 运行，需确保配置文件可读）：
    ```sh
+   git clone https://github.com/LuZW5732/Teamspeak6-Relay-Bot.git
+   cd Teamspeak6-Relay-Bot
    cp config/config.example.yaml config/config.yaml
    chmod 644 config/config.yaml
    ```
@@ -90,32 +126,6 @@ Bot 以普通 TS6 客户端身份加入服务器，由用户在网页管理台�
 > - `ICE_UDP_PORT`：媒体 UDP 端口，默认 **`50000`**（修改时需同步修改 `config/config.yaml` 中的 `ice.udp_port` 并重建容器）。
 > - `TS6_RELAY_WEB_TOKEN`：可选。留空时首次启动自动生成并写入 `/data/identity/initial_token.txt`。
 > - `TS6_SERVER_PASSWORD`：可选。TS6 服务器密码，也可直接在 WebUI「设置」页配置。
-
-#### 方式 B：1Panel 容器编排部署
-
-1Panel 的编排解析器推荐使用**短语法挂载**与绝对路径。在服务器上先建好 `/opt/ts6-relay-bot/config/config.yaml`（权限 `644`），再在 1Panel「容器 → 编排」中粘贴以下示例：
-
-```yaml
-services:
-  relaybot:
-    build: /opt/ts6-relay-bot   # 若使用预导入的离线镜像，改为 image: ts6-relay-bot:<tag>
-    restart: unless-stopped
-    stop_grace_period: 30s
-    environment:
-      TS6_SERVER_PASSWORD: "${TS6_SERVER_PASSWORD:-}"
-      TS6_RELAY_WEB_TOKEN: "${TS6_RELAY_WEB_TOKEN:-}"
-    ports:
-      - "${ICE_UDP_PORT:-50000}:${ICE_UDP_PORT:-50000}/udp"
-      - "${TS6_RELAY_WEB_PORT:-35700}:8080/tcp"   # 建议配合 1Panel HTTPS 反向代理时改为 127.0.0.1:35700:8080/tcp
-    volumes:
-      - /opt/ts6-relay-bot/config/config.yaml:/etc/ts6-relay/config.yaml:ro
-      - relaybot-data:/data
-    tmpfs:
-      - /run/ts6-relay:mode=0700,uid=10001,gid=10001
-
-volumes:
-  relaybot-data:
-```
 
 #### 独立部署 vs 同机部署的网络配置
 
