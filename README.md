@@ -137,8 +137,8 @@ volumes:
 需要 **Go 1.26+**（见 `go.mod`）：
 
 ```sh
-git clone <你的仓库地址>
-cd TS6relaybot
+git clone https://github.com/LuZW5732/Teamspeak6-Relay-Bot.git
+cd Teamspeak6-Relay-Bot
 go build -trimpath -ldflags '-s -w' -o relaybot .
 ```
 
