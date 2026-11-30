@@ -1,0 +1,6 @@
+services:
+  relaybot:
+    environment:
+      TS6_RELAY_WEB_TOKEN: "${TS6_RELAY_WEB_TOKEN:-}"
+    ports:
+      - "127.0.0.1:${TS6_RELAY_WEB_PORT:-35700}:8080/tcp"

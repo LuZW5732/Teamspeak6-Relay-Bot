@@ -1,0 +1,22 @@
+services:
+  relaybot:
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      TS6_SERVER_PASSWORD: "${TS6_SERVER_PASSWORD:-}"
+    ports:
+      - "${ICE_UDP_PORT:-50000}:${ICE_UDP_PORT:-50000}/udp"
+    volumes:
+      - type: bind
+        source: ./config/config.yaml
+        target: /etc/ts6-relay/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - relaybot-data:/data
+    tmpfs:
+      - /run/ts6-relay:mode=0700,uid=10001,gid=10001
+
+volumes:
+  relaybot-data:

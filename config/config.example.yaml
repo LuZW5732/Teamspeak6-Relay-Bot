@@ -1,0 +1,25 @@
+server:
+  # TeamSpeak 服务器地址和语音端口。
+  address: "ts.example.com:9987"
+  nickname: "Relay Bot"
+  password_env: TS6_SERVER_PASSWORD
+  identity_file: /data/identity/bot.key
+  identity_level: 8
+  # 连接后进入的频道名或十进制 ID，留空使用服务器安排的频道。
+  default_channel: ""
+
+policy:
+  max_viewers: 8
+
+ice:
+  # 修改此端口时，在 Compose 中为 ICE_UDP_PORT 设置相同的值。
+  udp_port: 50000
+  # 公网部署时填写观众可访问的 IP 地址。留空时使用自动发现的候选地址。
+  advertise_ip: ""
+  # 可选 STUN 服务，示例为 "stun:stun.example.com:3478"。
+  urls: []
+
+web:
+  enabled: false
+  listen: "127.0.0.1:8080"
+  token_env: TS6_RELAY_WEB_TOKEN

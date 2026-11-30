@@ -1,0 +1,6 @@
+/.env
+/.work/
+/config/config.yaml
+/data/
+/relaybot
+/relaybot.exe

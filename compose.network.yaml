@@ -1,0 +1,10 @@
+services:
+  relaybot:
+    networks:
+      - default
+      - ts6-shared
+
+networks:
+  ts6-shared:
+    external: true
+    name: "${TS6_SHARED_NETWORK:?Set TS6_SHARED_NETWORK to the existing TeamSpeak network}"
