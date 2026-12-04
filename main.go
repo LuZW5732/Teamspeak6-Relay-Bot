@@ -203,6 +203,7 @@ func connect(ctx context.Context, cfg config, id *identity.Identity, media *medi
 	if err != nil {
 		return err
 	}
+	muteBotVoice(ctx, c.UpdateClient)
 	b.enterDefaultChannel(strings.TrimSpace(cfg.Server.DefaultChannel))
 	slog.Info("connected to TS6", "channel", c.ChannelID())
 	tick := time.NewTicker(3 * time.Second)
@@ -257,6 +258,15 @@ func connect(ctx context.Context, cfg config, id *identity.Identity, media *medi
 				return err
 			}
 		}
+	}
+}
+
+func muteBotVoice(ctx context.Context, update func(context.Context, teamspeak.ClientUpdateOptions) error) {
+	call, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	yes := true
+	if err := update(call, teamspeak.ClientUpdateOptions{IsInputMuted: &yes, IsOutputMuted: &yes}); err != nil {
+		slog.Warn("mute bot voice audio", "error", err)
 	}
 }
 
