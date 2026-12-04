@@ -131,7 +131,7 @@ func newWebHandlerWithAuth(auth *webAuthStore, request func(context.Context, con
 		switch path {
 		case "state":
 			method = http.MethodGet
-		case "relay", "stop", "move":
+		case "relay", "stop", "move", "quality":
 		default:
 			writeWebError(w, http.StatusNotFound, "接口不存在。")
 			return
@@ -407,6 +407,27 @@ func decodeWebAction(w http.ResponseWriter, r *http.Request, action *controlActi
 		if _, hasChannel := fields["channel_id"]; hasChannel && len(fields) == 2 && strings.TrimSpace(fields["stream_id"]) != "" {
 			action.StreamID = stream.ID(fields["stream_id"])
 			return setWebChannel(w, fields["channel_id"], action)
+		}
+	case "quality":
+		preset := fields["preset"]
+		bitrate, hasBitrate := fields["bitrate_kbps"]
+		if strings.TrimSpace(preset) == "" {
+			break
+		}
+		if !hasBitrate {
+			if len(fields) == 1 && preset != "custom" {
+				action.Preset = preset
+				return true
+			}
+			break
+		}
+		if len(fields) == 2 {
+			kbps, err := strconv.ParseUint(bitrate, 10, strconv.IntSize-1)
+			if err == nil && (preset == "custom" || kbps == 0) {
+				action.Preset = preset
+				action.BitrateKbps = int(kbps)
+				return true
+			}
 		}
 	}
 	writeWebError(w, http.StatusBadRequest, "请求字段不符合此操作的要求。")

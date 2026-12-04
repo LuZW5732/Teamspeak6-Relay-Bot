@@ -69,6 +69,8 @@
             <div><dt>当前来源</dt><dd id="current-source">—</dd></div>
             <div><dt>观众</dt><dd id="viewers">—</dd></div>
             <div><dt>收到的数据包</dt><dd id="packets">—</dd></div>
+            <div><dt>源画质</dt><dd id="source-quality">—</dd></div>
+            <div><dt>当前码率</dt><dd id="current-bitrate">—</dd></div>
           </dl>
           <p id="bot-error" class="error" hidden></p>
         </section>
@@ -101,6 +103,27 @@
             </form>
           </section>
         </div>
+        <section class="panel quality-panel" aria-labelledby="quality-title">
+          <h2 id="quality-title">画质与码率调节（省流）</h2>
+          <p class="field-help">通过 WebRTC 带宽协商控制主播端编码码率（零服务端转码），档位与滑块上限自动跟随源直播清晰度。</p>
+          <div id="quality-presets" class="buttons" role="group" aria-label="码率档位">
+            <button type="button" class="secondary" data-preset="original" data-min-height="0" aria-pressed="true">原画</button>
+            <button type="button" class="secondary" data-preset="1080p" data-min-height="1080" aria-pressed="false">超清 1080p</button>
+            <button type="button" class="secondary" data-preset="720p" data-min-height="720" aria-pressed="false">高清 720p</button>
+            <button type="button" class="secondary" data-preset="540p" data-min-height="540" aria-pressed="false">标清 540p</button>
+            <button type="button" class="secondary" data-preset="480p" data-min-height="0" aria-pressed="false">省流 480p</button>
+          </div>
+          <form id="quality-form">
+            <div class="bitrate-label">
+              <label for="bitrate-slider">自定义码率</label>
+              <span id="bitrate-value">不限（原画）</span>
+            </div>
+            <input id="bitrate-slider" type="range" min="300" max="8000" step="100" aria-describedby="bitrate-limit">
+            <p id="bitrate-limit" class="field-help">上限：8.0 Mbps (8000 kbps)</p>
+            <button id="apply-bitrate" type="submit">应用自定义码率</button>
+          </form>
+          <p id="quality-notice" role="status" aria-live="polite" aria-atomic="true" hidden></p>
+        </section>
       </div>
 
       <section id="settings-view" class="panel" aria-labelledby="settings-title" hidden>

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/honeybbq/teamspeak-go/stream"
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
@@ -272,6 +273,82 @@ a=fmtp:111 minptime=10;stereo=1;useinbandfec=1
 	})
 }
 
+func TestNormalizeAnswerSDPWithBitrate(t *testing.T) {
+	const input = "v=0\r\nb=AS:8000\r\nt=0 0\r\n" +
+		"m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n" +
+		"b=AS:6000\r\nb=TIAS:5900000\r\nb=CT:7000\r\na=recvonly\r\n" +
+		"m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\n" +
+		"b=AS:192\r\nb=TIAS:128000\r\na=recvonly\r\n"
+	original := normalizeAnswerSDP(input)
+	if got := normalizeAnswerSDPWithBitrate(input, 0); got != original {
+		t.Fatalf("zero cap normalized to %q, want %q", got, original)
+	}
+	got := normalizeAnswerSDPWithBitrate(input, 1800)
+	want := strings.Replace(original, "\r\nb=AS:6000\r\nb=TIAS:5900000\r\n", "\r\n", 1)
+	want = strings.Replace(want, "\r\nb=CT:7000\r\n", "\r\nb=CT:7000\r\nb=AS:1800\r\n", 1)
+	if got != want {
+		t.Fatalf("capped SDP normalized to %q, want %q", got, want)
+	}
+	if second := normalizeAnswerSDPWithBitrate(got, 1800); second != got {
+		t.Fatalf("normalizing the capped SDP twice changed it to %q", second)
+	}
+}
+
+func TestQualityREMBTracksCapAndLiftsOnOriginal(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	defer cancel()
+	const ssrc uint32 = 4321
+	run := &relayRun{qualityWake: make(chan struct{}, 1)}
+	run.setQualityTarget(1800)
+	writes := make(chan []rtcp.Packet, 8)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		run.sendQualityREMB(ctx, ssrc, func(packets []rtcp.Packet) error {
+			select {
+			case writes <- packets:
+			case <-ctx.Done():
+			}
+			return nil
+		})
+	}()
+	receive := func(within time.Duration, wantBitrate float32) {
+		t.Helper()
+		select {
+		case packets := <-writes:
+			if len(packets) != 1 {
+				t.Fatalf("RTCP packet count = %d, want 1", len(packets))
+			}
+			remb, ok := packets[0].(*rtcp.ReceiverEstimatedMaximumBitrate)
+			if !ok {
+				t.Fatalf("RTCP packet type = %T, want REMB", packets[0])
+			}
+			if remb.Bitrate != wantBitrate || !slices.Equal(remb.SSRCs, []uint32{ssrc}) {
+				t.Errorf("REMB = %+v, want %g bps for SSRC %d", remb, wantBitrate, ssrc)
+			}
+		case <-time.After(within):
+			t.Fatalf("missing REMB for %g bps", wantBitrate)
+		}
+	}
+	receive(800*time.Millisecond, 1_800_000)
+	receive(2*time.Second, 1_800_000)
+	run.setQualityTarget(0)
+	receive(800*time.Millisecond, 25_000_000)
+	receive(2*time.Second, 25_000_000)
+	select {
+	case packets := <-writes:
+		t.Fatalf("unexpected REMB in original mode: %v", packets)
+	case <-time.After(1100 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(800 * time.Millisecond):
+		t.Fatal("REMB sender did not stop after cancellation")
+	}
+}
+
 func TestMediaLinkReplaysEarlyICERestartCandidate(t *testing.T) {
 	var settings webrtc.SettingEngine
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
@@ -400,7 +477,7 @@ func TestForwardRTPToTwoViewers(t *testing.T) {
 			forwarded := make(chan struct{}, 1)
 			forwardErr := make(chan error, 1)
 			upstream.OnTrack(func(src *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-				forwardErr <- forwardRTP(relayed, src, func() {
+				forwardErr <- forwardRTP(relayed, src, func(*rtp.Packet) {
 					select {
 					case forwarded <- struct{}{}:
 					default:

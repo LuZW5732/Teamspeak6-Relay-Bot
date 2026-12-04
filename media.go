@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 	"github.com/pion/ice/v4"
 	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -104,11 +106,14 @@ func supportedCodec(mime string) bool {
 	return false
 }
 
-func forwardRTP(dst *webrtc.TrackLocalStaticRTP, src *webrtc.TrackRemote, observe func()) error {
+func forwardRTP(dst *webrtc.TrackLocalStaticRTP, src *webrtc.TrackRemote, observe func(*rtp.Packet)) error {
 	for {
 		pkt, _, err := src.ReadRTP()
 		if err != nil {
 			return err
+		}
+		if observe != nil {
+			observe(pkt)
 		}
 		// Source RTP header extensions and CSRCs belong to the upstream session.
 		pkt.Extension = false
@@ -117,7 +122,6 @@ func forwardRTP(dst *webrtc.TrackLocalStaticRTP, src *webrtc.TrackRemote, observ
 		pkt.CSRC = nil
 		// A single disconnected viewer must not interrupt the source or other viewers.
 		_ = dst.WriteRTP(pkt)
-		observe()
 	}
 }
 
@@ -169,7 +173,7 @@ func (l *mediaLink) setRemote(kind webrtc.SDPType, sdp string) error {
 	return l.setRemoteLocked(kind, sdp)
 }
 
-func (l *mediaLink) acceptOffer(sdp string) (string, error) {
+func (l *mediaLink) acceptOffer(sdp string, maxVideoBitrateKbps ...int) (string, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err := l.setRemoteLocked(webrtc.SDPTypeOffer, sdp); err != nil {
@@ -182,10 +186,17 @@ func (l *mediaLink) acceptOffer(sdp string) (string, error) {
 	if err := l.pc.SetLocalDescription(answer); err != nil {
 		return "", err
 	}
+	if len(maxVideoBitrateKbps) != 0 {
+		return normalizeAnswerSDPWithBitrate(answer.SDP, maxVideoBitrateKbps[0]), nil
+	}
 	return normalizeAnswerSDP(answer.SDP), nil
 }
 
 func normalizeAnswerSDP(sdp string) string {
+	return normalizeAnswerSDPWithBitrate(sdp, 0)
+}
+
+func normalizeAnswerSDPWithBitrate(sdp string, maxVideoBitrateKbps int) string {
 	const (
 		fingerprint = "a=fingerprint:"
 		extmapMixed = "a=extmap-allow-mixed"
@@ -239,7 +250,7 @@ func normalizeAnswerSDP(sdp string) string {
 		for end < len(remaining) && !strings.HasPrefix(remaining[end], "m=") {
 			end++
 		}
-		media := normalizeAnswerMedia(slices.Clone(remaining[:end]), fingerprints)
+		media := normalizeAnswerMedia(slices.Clone(remaining[:end]), fingerprints, maxVideoBitrateKbps)
 		remaining = remaining[end:]
 		result = append(result, media...)
 	}
@@ -249,9 +260,15 @@ func normalizeAnswerSDP(sdp string) string {
 	return strings.Join(result, newline)
 }
 
-func normalizeAnswerMedia(media, fingerprints []string) []string {
+func normalizeAnswerMedia(media, fingerprints []string, maxVideoBitrateKbps int) []string {
 	m := strings.Fields(media[0])
 	isRTP := len(m) >= 4 && (m[0] == "m=audio" || m[0] == "m=video")
+	if isRTP && m[0] == "m=video" && maxVideoBitrateKbps > 0 {
+		media = slices.DeleteFunc(media, func(line string) bool {
+			return strings.HasPrefix(line, "b=AS:") || strings.HasPrefix(line, "b=TIAS:")
+		})
+		media = append(media, "b=AS:"+strconv.Itoa(maxVideoBitrateKbps))
+	}
 	if isRTP && m[1] != "0" {
 		if !slices.ContainsFunc(media, func(line string) bool { return strings.HasPrefix(line, "a=rtcp:") }) {
 			media = append(media, "a=rtcp:9 IN IP4 0.0.0.0")

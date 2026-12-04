@@ -24,6 +24,11 @@ const stream = byID("stream");
 const move = byID("move-button");
 const relay = byID("relay-button");
 const stop = byID("stop-button");
+const qualityPresets = byID("quality-presets");
+const qualityButtons = qualityPresets.querySelectorAll("button");
+const bitrateSlider = byID("bitrate-slider");
+const applyBitrate = byID("apply-bitrate");
+const qualityNotice = byID("quality-notice");
 const settingsForm = byID("settings-form");
 const settingsNotice = byID("settings-notice");
 const passwordMode = byID("password-mode");
@@ -57,6 +62,8 @@ let pollRequest;
 let pollFailed = false;
 let defaultChannelDirty = false;
 let defaultChannelRequest;
+let bitrateDraft = null;
+let bitratePointer = null;
 let settingsRevision = null;
 let settingsRequest;
 let accessRequest;
@@ -81,6 +88,53 @@ function showDefaultChannelNotice(message, error = false) {
   setText(defaultChannelNotice, message);
   defaultChannelNotice.classList.toggle("error", error);
   defaultChannelNotice.hidden = !message;
+}
+
+function showQualityNotice(message, error = false) {
+  setText(qualityNotice, message);
+  qualityNotice.classList.toggle("error", error);
+  qualityNotice.hidden = !message;
+}
+
+function formatBitrate(kbps, includeKbps = false) {
+  if (kbps < 1000) return `${kbps} kbps`;
+  const mbps = `${(kbps / 1000).toFixed(1)} Mbps`;
+  return includeKbps ? `${mbps} (${kbps} kbps)` : mbps;
+}
+
+function renderQuality(unavailable) {
+  const { source_width, source_height, video_codec, current_bitrate_kbps, max_bitrate_kbps,
+    target_bitrate_kbps, quality_preset } = snapshot;
+  const resolution = source_width > 0 && source_height > 0 ? `${source_width}×${source_height}` : "";
+  const codec = video_codec || "";
+  setText(byID("source-quality"), resolution && codec ? `${resolution} (${codec})` : resolution || codec || "—");
+  setText(byID("current-bitrate"), current_bitrate_kbps > 0 ? formatBitrate(current_bitrate_kbps) : "—");
+  for (const button of qualityButtons) {
+    const minHeight = Number(button.dataset.minHeight);
+    const exceedsSource = source_height > 0 && source_height < minHeight;
+    button.disabled = unavailable || exceedsSource;
+    button.title = exceedsSource ? `源直播低于 ${minHeight}p` : "";
+    button.setAttribute("aria-pressed", String(button.dataset.preset === (quality_preset || "original")));
+  }
+
+  const minimum = Number(bitrateSlider.min);
+  const step = Number(bitrateSlider.step);
+  const cap = max_bitrate_kbps > 0 ? max_bitrate_kbps : 8000;
+  const sliderCap = Math.max(minimum, minimum + Math.floor((cap - minimum) / step) * step);
+  const target = target_bitrate_kbps > 0 ? target_bitrate_kbps : null;
+  if (bitratePointer === null) {
+    const maximum = String(sliderCap);
+    if (bitrateSlider.max !== maximum) bitrateSlider.max = maximum;
+    const value = bitrateDraft ?? target ?? (minimum + sliderCap) / 2;
+    bitrateSlider.value = String(Math.min(value, sliderCap));
+  }
+  const selected = bitrateDraft !== null ? bitrateSlider.valueAsNumber : target;
+  const label = selected === null ? "不限（原画）" : formatBitrate(selected, true);
+  bitrateSlider.setAttribute("aria-valuetext", label);
+  setText(byID("bitrate-value"), label);
+  setText(byID("bitrate-limit"), `上限：${formatBitrate(cap, true)}`);
+  bitrateSlider.disabled = unavailable || cap < minimum;
+  applyBitrate.disabled = bitrateSlider.disabled || selected !== bitrateSlider.valueAsNumber || selected > cap;
 }
 
 function updateSelect(select, placeholder, entries, selection) {
@@ -174,6 +228,7 @@ function render() {
   defaultChannelInput.disabled = running || Boolean(defaultChannelRequest);
   saveDefaultChannel.disabled = defaultChannelInput.disabled;
   const unavailable = !online || running || pollFailed || Boolean(defaultChannelRequest);
+  renderQuality(unavailable);
   const active = online && phase !== "offline" && phase !== "idle";
   channel.disabled = unavailable || channelList.length === 0;
   stream.disabled = unavailable || streamList.length === 0;
@@ -247,6 +302,9 @@ function resetSession() {
   defaultChannelDirty = false;
   defaultChannelForm.reset();
   showDefaultChannelNotice("");
+  bitrateDraft = null;
+  bitratePointer = null;
+  showQualityNotice("");
   settingsRequest?.abort();
   settingsRequest = null;
   accessRequest?.abort();
@@ -552,25 +610,29 @@ resetForm.addEventListener("submit", async (event) => {
 async function operate(action, body) {
   if (running || !mode || pollFailed || defaultChannelRequest) return;
   const trigger = document.activeElement;
+  const qualityAction = action === "quality";
+  const announce = qualityAction ? showQualityNotice : showNotice;
   running = true;
   clearTimeout(pollTimer);
   pollRequest?.abort();
-  showNotice("正在提交操作…");
+  announce(qualityAction ? "正在提交码率设置…" : "正在提交操作…");
   render();
   try {
     const state = await request(action, body);
     if (!mode) return;
     if (mode === "admin") requireAdminState(state);
     snapshot = state;
-    showNotice("");
+    if (qualityAction) bitrateDraft = null;
+    announce(qualityAction ? "码率设置已更新。" : "");
   } catch (error) {
     if (!mode || handleUnauthorized(error)) return;
-    showNotice(error.status ? error.message : "无法提交操作，请重试。", true);
+    announce(error.status ? error.message : "无法提交操作，请重试。", true);
   } finally {
     running = false;
     render();
     if (!mode) tokenInput.focus();
     else if (!trigger.disabled) trigger.focus();
+    else if (qualityAction && !bitrateSlider.disabled) bitrateSlider.focus();
     else if (action === "move" && !channel.disabled) channel.focus();
     else if (!stream.disabled) stream.focus();
     else logout.focus();
@@ -685,6 +747,38 @@ byID("relay-form").addEventListener("submit", (event) => {
 
 stop.addEventListener("click", () => {
   if (!stop.disabled) operate("stop", {});
+});
+
+qualityPresets.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-preset]");
+  if (button && !button.disabled) operate("quality", { preset: button.dataset.preset });
+});
+
+bitrateSlider.addEventListener("pointerdown", (event) => {
+  if (event.isPrimary && event.button === 0) bitratePointer = event.pointerId;
+});
+
+function finishBitrateDrag(event) {
+  if (bitratePointer === null || (event.type !== "blur" && event.pointerId !== bitratePointer)) return;
+  bitratePointer = null;
+  if (mode) render();
+}
+
+window.addEventListener("pointerup", finishBitrateDrag);
+window.addEventListener("pointercancel", finishBitrateDrag);
+window.addEventListener("blur", finishBitrateDrag);
+
+bitrateSlider.addEventListener("input", () => {
+  bitrateDraft = bitrateSlider.valueAsNumber;
+  showQualityNotice("");
+  render();
+});
+
+byID("quality-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!applyBitrate.disabled) {
+    operate("quality", { preset: "custom", bitrate_kbps: bitrateSlider.value });
+  }
 });
 
 loadAuthStatus();

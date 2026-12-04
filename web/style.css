@@ -63,6 +63,19 @@ h2 { margin: 0 0 1rem; font-size: 1.15rem; }
 
 .controls { align-items: stretch; }
 .controls form { gap: .85rem; }
+.quality-panel { margin-top: 1rem; }
+#quality-presets { margin: 1rem 0; }
+#quality-form { max-width: 36rem; }
+.bitrate-label {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .35rem 1rem;
+  width: 100%;
+}
+#bitrate-value { color: #154d46; font-size: .9rem; font-variant-numeric: tabular-nums; }
+#bitrate-slider { padding: 0; border: 0; cursor: pointer; }
+#bitrate-slider:disabled { cursor: default; }
 
 .metrics { margin: 1.25rem 0 0; }
 .metrics > div {
@@ -83,7 +96,7 @@ dd { margin: .3rem 0 0; font-size: 1.05rem; font-weight: 600; font-variant-numer
   font-weight: 600;
 }
 #phase-description { color: #435d59; }
-#notice, #poll-notice, #password-reminder, #access-notice, #settings-notice, #default-channel-notice {
+#notice, #poll-notice, #password-reminder, #access-notice, #settings-notice, #default-channel-notice, #quality-notice {
   border: 1px solid #d7e3e0;
   border-radius: .65rem;
   padding: .7rem .9rem;
@@ -113,8 +126,8 @@ button.secondary { color: #174f48; border-color: #829b96; background: #fff; }
 .view-nav button.secondary { border-color: transparent; background: transparent; }
 button:hover:enabled { background: #00433d; color: #fff; }
 button.secondary:hover:enabled { background: #e8f1ef; color: #075e56; }
-.view-nav button.secondary[aria-pressed="true"] { border-color: #075e56; color: #fff; background: #075e56; }
-.view-nav button.secondary[aria-pressed="true"]:hover:enabled { color: #fff; background: #00433d; }
+:is(.view-nav, #quality-presets) button.secondary[aria-pressed="true"] { border-color: #075e56; color: #fff; background: #075e56; }
+:is(.view-nav, #quality-presets) button.secondary[aria-pressed="true"]:hover:enabled { color: #fff; background: #00433d; }
 button:disabled, select:disabled { opacity: .58; cursor: default; }
 :is(input, select, textarea, button):focus,
 button.secondary:focus, .view-nav button.secondary:focus {
@@ -143,7 +156,7 @@ button.secondary:focus, .view-nav button.secondary:focus {
 input[readonly] { background: #f2f6f5; }
 
 @media (min-width: 48rem) {
-  .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 
 @media (max-width: 38rem) {

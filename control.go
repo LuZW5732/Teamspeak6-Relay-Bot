@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -16,23 +17,33 @@ import (
 )
 
 type controlAction struct {
-	Kind      string
-	ChannelID teamspeak.ChannelID
-	StreamID  stream.ID
+	Kind        string
+	ChannelID   teamspeak.ChannelID
+	StreamID    stream.ID
+	Preset      string
+	BitrateKbps int
 }
 
 type controlState struct {
-	Online         bool             `json:"online"`
-	ChannelID      string           `json:"channel_id"`
-	DefaultChannel string           `json:"default_channel"`
-	Channels       []controlChannel `json:"channels"`
-	Streams        []controlStream  `json:"streams"`
-	Phase          string           `json:"phase"`
-	SourceID       string           `json:"source_id"`
-	SourceName     string           `json:"source_name"`
-	Viewers        int32            `json:"viewers"`
-	Packets        uint64           `json:"packets"`
-	LastError      string           `json:"last_error"`
+	Online             bool             `json:"online"`
+	ChannelID          string           `json:"channel_id"`
+	DefaultChannel     string           `json:"default_channel"`
+	Channels           []controlChannel `json:"channels"`
+	Streams            []controlStream  `json:"streams"`
+	Phase              string           `json:"phase"`
+	SourceID           string           `json:"source_id"`
+	SourceName         string           `json:"source_name"`
+	Viewers            int32            `json:"viewers"`
+	Packets            uint64           `json:"packets"`
+	LastError          string           `json:"last_error"`
+	VideoCodec         string           `json:"video_codec"`
+	SourceWidth        int              `json:"source_width"`
+	SourceHeight       int              `json:"source_height"`
+	CurrentBitrateKbps int              `json:"current_bitrate_kbps"`
+	SourceBitrateKbps  int              `json:"source_bitrate_kbps"`
+	MaxBitrateKbps     int              `json:"max_bitrate_kbps"`
+	TargetBitrateKbps  int              `json:"target_bitrate_kbps"`
+	QualityPreset      string           `json:"quality_preset"`
 }
 
 type controlChannel struct {
@@ -81,7 +92,10 @@ type controlResult struct {
 }
 
 func offlineState() controlState {
-	return controlState{Phase: "offline", Channels: []controlChannel{}, Streams: []controlStream{}}
+	return controlState{
+		Phase: "offline", Channels: []controlChannel{}, Streams: []controlStream{},
+		QualityPreset: "original", MaxBitrateKbps: maxBitrateForSource(0, 0, 0),
+	}
 }
 
 func (p *controlPlane) attach() (*controlSession, func()) {
@@ -152,8 +166,50 @@ func (b *bot) applyControl(action controlAction) error {
 		return b.stopCurrent()
 	case "move":
 		return b.moveChannel(action.ChannelID)
+	case "quality":
+		return b.applyQuality(action.Preset, action.BitrateKbps)
 	default:
 		return &controlError{http.StatusBadRequest, "未知操作。"}
+	}
+}
+
+func (b *bot) applyQuality(preset string, bitrateKbps int) error {
+	selected, ok := qualityPresets[preset]
+	if !ok {
+		return &controlError{http.StatusBadRequest, "未知画质档位。"}
+	}
+	b.qualityMu.Lock()
+	defer b.qualityMu.Unlock()
+	r := b.qualityRun
+	if r != nil && r.sourceHeight > 0 && selected.minSourceHeight > r.sourceHeight {
+		return &controlError{http.StatusBadRequest, "所选档位高于当前源直播清晰度。"}
+	}
+	target := selected.bitrateKbps
+	if preset == "custom" {
+		limit := r.qualityLimit()
+		if bitrateKbps < minBitrateKbps || bitrateKbps > limit {
+			return &controlError{http.StatusBadRequest, fmt.Sprintf("自定义码率必须在 %d 到 %d kbps 之间。", minBitrateKbps, limit)}
+		}
+		target = bitrateKbps
+	}
+	b.QualityPreset, b.TargetBitrateKbps = preset, target
+	if r != nil {
+		r.setQualityTarget(target)
+	}
+	return nil
+}
+
+// clampQualityLocked reconciles the selection with a new source or a resolution change.
+func (b *bot) clampQualityLocked(r *relayRun) {
+	if b.QualityPreset == "" || b.TargetBitrateKbps == 0 {
+		b.QualityPreset = "original"
+		return
+	}
+	preset := qualityPresets[b.QualityPreset]
+	limit := r.qualityLimit()
+	if b.TargetBitrateKbps > limit || (r.sourceHeight > 0 && preset.minSourceHeight > r.sourceHeight) {
+		b.QualityPreset = "custom"
+		b.TargetBitrateKbps = min(b.TargetBitrateKbps, limit)
 	}
 }
 
@@ -257,6 +313,17 @@ func (b *bot) controlState() controlState {
 		state.Viewers = active.viewers.Load()
 		state.Packets = active.packets.Load()
 	}
+	b.qualityMu.Lock()
+	r := b.qualityRun
+	state.MaxBitrateKbps = r.qualityLimit()
+	state.QualityPreset, state.TargetBitrateKbps = b.QualityPreset, b.TargetBitrateKbps
+	if r != nil {
+		state.VideoCodec = r.videoCodec
+		state.SourceWidth, state.SourceHeight = r.sourceWidth, r.sourceHeight
+		state.CurrentBitrateKbps = r.bitrate.kbps(time.Now())
+		state.SourceBitrateKbps = r.sourceBitrateKbps
+	}
+	b.qualityMu.Unlock()
 	return state
 }
 

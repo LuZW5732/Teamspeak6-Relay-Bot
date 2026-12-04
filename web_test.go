@@ -124,6 +124,108 @@ func TestWebRequiresAdminTokenForSettings(t *testing.T) {
 	}
 }
 
+func TestWebQualityAuthorizationAndState(t *testing.T) {
+	auth := newMemoryWebAuth(testWebToken)
+	wantAction := controlAction{Kind: "quality", Preset: "custom", BitrateKbps: 1800}
+	calls := 0
+	handler := newWebHandlerWithAuth(auth, func(_ context.Context, action controlAction) (controlState, error) {
+		calls++
+		if action != wantAction {
+			t.Errorf("action = %+v, want %+v", action, wantAction)
+		}
+		return controlState{Online: true, Phase: "published", DefaultChannel: "Lobby", VideoCodec: "H264",
+			SourceWidth: 1920, SourceHeight: 1080, CurrentBitrateKbps: 1600, SourceBitrateKbps: 3000,
+			MaxBitrateKbps: 3000, TargetBitrateKbps: 1800, QualityPreset: "custom"}, nil
+	}, nil)
+	check := func(t *testing.T, bearer string, wantStatus int, admin bool) {
+		t.Helper()
+		request := webTestRequest(http.MethodPost, "/api/quality", `{"preset":"custom","bitrate_kbps":"1800"}`)
+		request.Header.Del("Authorization")
+		if bearer != "" {
+			request.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != wantStatus {
+			t.Fatalf("status = %d, want %d; body = %s", recorder.Code, wantStatus, recorder.Body.String())
+		}
+		if wantStatus == http.StatusUnauthorized {
+			if got := recorder.Header().Get("WWW-Authenticate"); got != "Bearer" {
+				t.Errorf("WWW-Authenticate = %q, want Bearer", got)
+			}
+			return
+		}
+		var response map[string]any
+		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		for key, want := range map[string]any{
+			"online": true, "phase": "published", "video_codec": "H264", "quality_preset": "custom",
+			"source_width": float64(1920), "source_height": float64(1080), "current_bitrate_kbps": float64(1600),
+			"source_bitrate_kbps": float64(3000), "max_bitrate_kbps": float64(3000), "target_bitrate_kbps": float64(1800),
+		} {
+			if got := response[key]; got != want {
+				t.Errorf("%s = %v, want %v", key, got, want)
+			}
+		}
+		if _, present := response["default_channel"]; present != admin {
+			t.Errorf("default_channel present = %t, want %t", present, admin)
+		}
+	}
+	t.Run("open guest", func(t *testing.T) { check(t, "", http.StatusOK, false) })
+	const password = "guest-test-password"
+	if err := auth.setGuestPolicy("password", password); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("locked guest", func(t *testing.T) { check(t, "", http.StatusUnauthorized, false) })
+	t.Run("invalid token", func(t *testing.T) { check(t, "incorrect", http.StatusUnauthorized, false) })
+	guest, err := auth.loginGuest(password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, _, err := auth.loginAdmin(testWebToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("guest bearer", func(t *testing.T) { check(t, guest, http.StatusOK, false) })
+	t.Run("admin bearer", func(t *testing.T) { check(t, admin, http.StatusOK, true) })
+	if calls != 3 {
+		t.Errorf("control calls = %d, want 3", calls)
+	}
+}
+
+func TestWebQualityRequestValidation(t *testing.T) {
+	tests := []struct {
+		name, method, body string
+		want               int
+	}{
+		{"read", http.MethodGet, "", http.StatusMethodNotAllowed},
+		{"missing preset", http.MethodPost, `{"bitrate_kbps":"1200"}`, http.StatusBadRequest},
+		{"blank preset", http.MethodPost, `{"preset":" "}`, http.StatusBadRequest},
+		{"missing custom bitrate", http.MethodPost, `{"preset":"custom"}`, http.StatusBadRequest},
+		{"numeric bitrate", http.MethodPost, `{"preset":"custom","bitrate_kbps":1200}`, http.StatusBadRequest},
+		{"negative bitrate", http.MethodPost, `{"preset":"custom","bitrate_kbps":"-1"}`, http.StatusBadRequest},
+		{"non-decimal bitrate", http.MethodPost, `{"preset":"custom","bitrate_kbps":"0xff"}`, http.StatusBadRequest},
+		{"out of range bitrate", http.MethodPost, `{"preset":"custom","bitrate_kbps":"18446744073709551616"}`, http.StatusBadRequest},
+		{"preset with override", http.MethodPost, `{"preset":"original","bitrate_kbps":"1200"}`, http.StatusBadRequest},
+		{"unexpected field", http.MethodPost, `{"preset":"original","extra":"0"}`, http.StatusBadRequest},
+		{"duplicate preset", http.MethodPost, `{"preset":"original","preset":"custom"}`, http.StatusBadRequest},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			handler := newWebHandler(testWebToken, func(_ context.Context, action controlAction) (controlState, error) {
+				t.Errorf("unexpected action %+v", action)
+				return controlState{}, nil
+			})
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, webTestRequest(test.method, "/api/quality", test.body))
+			if recorder.Code != test.want {
+				t.Fatalf("status = %d, want %d; body = %s", recorder.Code, test.want, recorder.Body.String())
+			}
+		})
+	}
+}
+
 func TestWebDispatchesControlActions(t *testing.T) {
 	tests := []struct {
 		method, kind, body string
@@ -133,6 +235,8 @@ func TestWebDispatchesControlActions(t *testing.T) {
 		{http.MethodPost, "relay", `{"stream_id":"source-123","channel_id":"7"}`, controlAction{Kind: "relay", ChannelID: 7, StreamID: "source-123"}},
 		{http.MethodPost, "move", `{"channel_id":"42"}`, controlAction{Kind: "move", ChannelID: 42}},
 		{http.MethodPost, "stop", `{}`, controlAction{Kind: "stop"}},
+		{http.MethodPost, "quality", `{"preset":"original"}`, controlAction{Kind: "quality", Preset: "original"}},
+		{http.MethodPost, "quality", `{"preset":"original","bitrate_kbps":"0"}`, controlAction{Kind: "quality", Preset: "original"}},
 	}
 	for _, test := range tests {
 		t.Run(test.kind, func(t *testing.T) {

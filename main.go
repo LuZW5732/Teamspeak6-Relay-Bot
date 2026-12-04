@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -33,6 +34,11 @@ type bot struct {
 	active    *relayRun
 	lists     map[teamspeak.UID][]source
 	lastError string
+
+	qualityMu         sync.Mutex // Guards the quality selection and the current run's video metrics.
+	qualityRun        *relayRun
+	QualityPreset     string
+	TargetBitrateKbps int
 }
 
 func main() {
@@ -156,7 +162,10 @@ func connect(ctx context.Context, cfg config, id *identity.Identity, media *medi
 		return err
 	}
 	s := stream.New(c, stream.Options{})
-	b := &bot{ctx: ctx, cfg: cfg, client: c, streams: s, media: media, lists: make(map[teamspeak.UID][]source)}
+	b := &bot{
+		ctx: ctx, cfg: cfg, client: c, streams: s, media: media,
+		lists: make(map[teamspeak.UID][]source), QualityPreset: "original",
+	}
 	defer func() {
 		b.stopRelay()
 		call, cancel := context.WithTimeout(context.Background(), 5*time.Second)

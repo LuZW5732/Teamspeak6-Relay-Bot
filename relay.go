@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	teamspeak "github.com/honeybbq/teamspeak-go"
 	"github.com/honeybbq/teamspeak-go/stream"
 	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -38,6 +40,115 @@ type relayRun struct {
 	packets atomic.Uint64
 	err     error // read after done closes
 	dirty   bool  // failed publication teardown requires a new TS6 connection
+
+	qualityTarget     atomic.Int32
+	qualitySDPLimited atomic.Bool
+	qualityWake       chan struct{}
+
+	// Video metrics are read and updated under bot.qualityMu.
+	videoCodec        string
+	sourceWidth       int
+	sourceHeight      int
+	sourceBitrateKbps int
+	bitrate           bitrateMeter
+}
+
+func (r *relayRun) qualityLimit() int {
+	if r == nil {
+		return maxBitrateForSource(0, 0, 0)
+	}
+	return maxBitrateForSource(r.sourceWidth, r.sourceHeight, r.sourceBitrateKbps)
+}
+
+func (r *relayRun) setQualityTarget(kbps int) {
+	if r.qualityTarget.Swap(int32(kbps)) != int32(kbps) {
+		r.wakeQuality()
+	}
+}
+
+func (r *relayRun) wakeQuality() {
+	select {
+	case r.qualityWake <- struct{}{}:
+	default:
+	}
+}
+
+func (b *bot) observeVideo(r *relayRun, now time.Time, mime string, pkt *rtp.Packet) {
+	width, height, detected := probeVideoResolution(mime, pkt.Payload)
+	b.qualityMu.Lock()
+	defer b.qualityMu.Unlock()
+	if b.qualityRun != r {
+		return
+	}
+	r.bitrate.add(now, pkt.MarshalSize())
+	r.sourceBitrateKbps = max(r.sourceBitrateKbps, r.bitrate.kbps(now))
+	if detected && (width != r.sourceWidth || height != r.sourceHeight) {
+		r.sourceWidth, r.sourceHeight = width, height
+		b.clampQualityLocked(r)
+		r.setQualityTarget(b.TargetBitrateKbps)
+	}
+}
+
+func (r *relayRun) sendQualityREMB(ctx context.Context, ssrc uint32, writeRTCP func([]rtcp.Packet) error) {
+	const interval = time.Second
+	const liftBitrate = 25_000_000
+	var timer *time.Timer
+	var tick <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	var lastTarget int32
+	repeatLift := false
+	update := func(periodic bool) {
+		if ctx.Err() != nil {
+			return
+		}
+		target := r.qualityTarget.Load()
+		sdpLimited := r.qualitySDPLimited.Swap(false)
+		var bps int32
+		switch {
+		case target > 0 && (periodic || target != lastTarget):
+			bps = target * 1000
+			repeatLift = false
+		case target == 0 && (lastTarget > 0 || sdpLimited):
+			bps = liftBitrate
+			repeatLift = true
+		case target == 0 && periodic && repeatLift:
+			bps = liftBitrate
+			repeatLift = false
+		default:
+			return
+		}
+		lastTarget = target
+		if err := writeRTCP([]rtcp.Packet{&rtcp.ReceiverEstimatedMaximumBitrate{
+			Bitrate: float32(bps), SSRCs: []uint32{ssrc},
+		}}); err != nil {
+			slog.Debug("upstream REMB send failed", "ssrc", ssrc, "error", err)
+		}
+		if target > 0 || repeatLift {
+			if timer == nil {
+				timer = time.NewTimer(interval)
+			} else {
+				timer.Reset(interval)
+			}
+			tick = timer.C
+		} else {
+			tick = nil
+		}
+	}
+	update(false)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.qualityWake:
+			update(false)
+		case <-tick:
+			update(true)
+		}
+	}
 }
 
 func (r *relayRun) phaseName() string {
@@ -55,9 +166,20 @@ func (r *relayRun) phaseName() string {
 
 func (b *bot) launch(origin source) *relayRun {
 	ctx, cancel := context.WithCancel(b.ctx)
-	r := &relayRun{source: origin, cancel: cancel, done: make(chan struct{})}
+	r := &relayRun{source: origin, cancel: cancel, done: make(chan struct{}), qualityWake: make(chan struct{}, 1)}
+	b.qualityMu.Lock()
+	b.qualityRun = r
+	b.clampQualityLocked(r)
+	r.setQualityTarget(b.TargetBitrateKbps)
+	b.qualityMu.Unlock()
 	go func() {
 		defer close(r.done)
+		defer cancel()
+		defer func() {
+			b.qualityMu.Lock()
+			b.qualityRun = nil
+			b.qualityMu.Unlock()
+		}()
 		r.err = b.runRelay(ctx, r)
 		if r.err != nil && !errors.Is(r.err, context.Canceled) {
 			slog.Warn("relay ended", "stream", r.info.ID, "error", r.err)
@@ -96,7 +218,25 @@ func (b *bot) runRelay(ctx context.Context, r *relayRun) error {
 		return err
 	}
 	defer pc.Close()
+	rembCtx, cancelREMB := context.WithCancel(ctx)
+	defer cancelREMB()
 	link := newMediaLink(pc)
+	answerSource := func(ctx context.Context, offer string) (string, error) {
+		target := int(r.qualityTarget.Load())
+		answer, err := link.acceptOffer(offer, target)
+		if err != nil {
+			return "", fmt.Errorf("accept source offer: %w", err)
+		}
+		if err := view.Answer(ctx, answer); err != nil {
+			return "", fmt.Errorf("answer source offer: %w", err)
+		}
+		// A cap can be cleared while the answer is in flight or before video arrives.
+		if target > 0 {
+			r.qualitySDPLimited.Store(true)
+			r.wakeQuality()
+		}
+		return answer, nil
+	}
 	pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 		slog.Info("upstream ICE state", "stream", r.info.ID, "state", state.String())
 	})
@@ -118,10 +258,11 @@ func (b *bot) runRelay(ctx context.Context, r *relayRun) error {
 	var videoTime atomic.Int64
 	var gotAudio, gotVideo atomic.Bool
 	pc.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		slog.Info("upstream track", "stream", r.info.ID, "kind", remote.Kind().String(), "codec", remote.Codec().MimeType)
-		if !supportedCodec(remote.Codec().MimeType) {
+		mime := remote.Codec().MimeType
+		slog.Info("upstream track", "stream", r.info.ID, "kind", remote.Kind().String(), "codec", mime)
+		if !supportedCodec(mime) {
 			if remote.Kind() == webrtc.RTPCodecTypeVideo {
-				link.fail(fmt.Errorf("unsupported video codec %s", remote.Codec().MimeType))
+				link.fail(fmt.Errorf("unsupported video codec %s", mime))
 			}
 			return
 		}
@@ -138,23 +279,30 @@ func (b *bot) runRelay(ctx context.Context, r *relayRun) error {
 			link.fail(err)
 			return
 		}
+		var observe func(*rtp.Packet)
 		if remote.Kind() == webrtc.RTPCodecTypeVideo {
+			_, codec, _ := strings.Cut(mime, "/")
+			b.qualityMu.Lock()
+			r.videoCodec = strings.ToUpper(codec)
+			b.qualityMu.Unlock()
 			r.phase.CompareAndSwap(relayAwaitingVideo, relayReceiving)
+			go r.sendQualityREMB(rembCtx, uint32(remote.SSRC()), pc.WriteRTCP)
+			observe = func(pkt *rtp.Packet) {
+				now := time.Now()
+				r.packets.Add(1)
+				videoTime.Store(now.UnixNano())
+				b.observeVideo(r, now, mime, pkt)
+			}
 		}
 		tracks <- relayTrack{remote: remote, local: out}
-		err = forwardRTP(out, remote, func() {
-			if remote.Kind() == webrtc.RTPCodecTypeVideo {
-				r.packets.Add(1)
-				videoTime.Store(time.Now().UnixNano())
-			}
-		})
+		err = forwardRTP(out, remote, observe)
 		if remote.Kind() == webrtc.RTPCodecTypeVideo {
 			link.fail(err)
 		}
 	})
 	offerSDP := view.Offer()
 	slog.Debug("upstream offer", "stream", r.info.ID, "bytes", len(offerSDP), "sdp", offerSDP)
-	answerSDP, err := link.acceptOffer(offerSDP)
+	answerSDP, err := answerSource(setup, offerSDP)
 	if err != nil {
 		return err
 	}
@@ -166,9 +314,6 @@ func (b *bot) runRelay(ctx context.Context, r *relayRun) error {
 		case <-timer.C:
 		}
 		return ctx.Err()
-	}
-	if err := view.Answer(setup, answerSDP); err != nil {
-		return err
 	}
 	slog.Debug("upstream answer sent", "stream", r.info.ID, "bytes", len(answerSDP), "sdp", answerSDP)
 	// The TS6 client installs the remote description asynchronously after Answer.
@@ -183,17 +328,12 @@ func (b *bot) runRelay(ctx context.Context, r *relayRun) error {
 		if err := signalCtx.Err(); err != nil {
 			return err
 		}
-		answerSDP, err := link.acceptOffer(sdp)
-		if err != nil {
-			cancelSignal()
-			return fmt.Errorf("accept source offer: %w", err)
-		}
 		call, cancel := context.WithTimeout(signalCtx, 5*time.Second)
-		err = view.Answer(call, answerSDP)
+		_, err := answerSource(call, sdp)
 		cancel()
 		if err != nil {
 			cancelSignal()
-			return fmt.Errorf("answer source offer: %w", err)
+			return err
 		}
 		slog.Info("upstream renegotiation answered", "stream", r.info.ID)
 		return waitDelay(signalCtx, 50*time.Millisecond)
